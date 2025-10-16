@@ -4,8 +4,8 @@
     clippy::indexing_slicing,
     clippy::panic
 )]
-use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
 use globset::Glob;
 use log::debug;
@@ -26,32 +26,50 @@ mod proxy;
 pub use proxy::*;
 
 #[derive(Clone, Debug, Default)]
-struct HostConfig {
-    /// http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#User
-    user: Option<String>,
-    /// http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#Hostname
-    hostname: Option<String>,
-    /// http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#Port
-    port: Option<u16>,
-    /// http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#IdentityFile
-    identity_file: Option<Vec<PathBuf>>,
-    /// http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#ProxyCommand
-    proxy_command: Option<String>,
-    /// http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#ProxyJump
-    proxy_jump: Option<String>,
-    /// http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#AddKeysToAgent
-    add_keys_to_agent: Option<AddKeysToAgent>,
-    /// http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#UserKnownHostsFile
-    user_known_hosts_file: Option<PathBuf>,
-    /// http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#StrictHostKeyChecking
-    strict_host_key_checking: Option<bool>,
+pub struct HostConfig {
+    /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#User>
+    pub user: Option<String>,
+    /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#Hostname>
+    pub hostname: Option<String>,
+    /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#Port>
+    pub port: Option<u16>,
+    /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#IdentityFile>
+    pub identity_file: Option<Vec<PathBuf>>,
+    /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#IdentityAgent>
+    pub identity_agent: Option<IdentityAgent>,
+    /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#ProxyCommand>
+    pub proxy_command: Option<String>,
+    /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#ProxyJump>
+    pub proxy_jump: Option<String>,
+    /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#AddKeysToAgent>
+    pub add_keys_to_agent: Option<AddKeysToAgent>,
+    /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#UserKnownHostsFile>
+    pub user_known_hosts_file: Option<PathBuf>,
+    /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#StrictHostKeyChecking>
+    pub strict_host_key_checking: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum IdentityAgent {
+    Var(String),
+    Path(String),
+}
+impl IdentityAgent {
+    pub fn resolve_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Path(path) => path.as_str().expand_home().ok(),
+            Self::Var(var) => env::var(var)
+                .ok()
+                .and_then(|s| s.as_str().expand_home().ok()),
+        }
+    }
 }
 
 impl HostConfig {
     fn merge(mut left: Self, right: &Self) -> Self {
         macro_rules! clone_if_none {
             ($left:ident, $right:ident, $($field:ident),+) => {
-                $(if $left.$field.is_none() {
+                $(if $left.$field.is_none() && $right.$field.is_some() {
                     $left.$field = $right.$field.clone();
                 })+
             };
@@ -63,6 +81,7 @@ impl HostConfig {
             user,
             hostname,
             port,
+            identity_agent,
             proxy_command,
             proxy_jump,
             add_keys_to_agent,
@@ -73,12 +92,48 @@ impl HostConfig {
         // Special-case IdentityFile param
         if let Some(right_identity_files) = right.identity_file.as_deref() {
             if let Some(identity_files) = left.identity_file.as_mut() {
-                identity_files.extend(right_identity_files.iter().cloned())
+                identity_files.extend(right_identity_files.iter().cloned());
             } else {
-                left.identity_file = Some(Vec::from_iter(right_identity_files.iter().cloned()))
+                left.identity_file = Some(Vec::from_iter(right_identity_files.iter().cloned()));
             }
         }
         left
+    }
+
+    fn host(&self) -> &str {
+        self.hostname.as_deref().unwrap_or_default()
+    }
+
+    fn port(&self) -> u16 {
+        self.port.unwrap_or(22)
+    }
+
+    // Look for any of the ssh_config(5) percent-style tokens and expand them
+    // based on current data in the struct, returning a new String. This function
+    // can be employed late/lazy eg just before establishing a stream using ProxyCommand
+    // but also can be used to modify Hostname as config parse time
+    fn expand_tokens(&self, original: &str) -> String {
+        let mut string = original.to_string();
+        string = string.replace("%u", self.user.as_deref().unwrap_or_default());
+        string = string.replace("%h", self.host());
+        string = string.replace("%H", self.host());
+        string = string.replace("%p", &self.port.unwrap_or(22).to_string());
+        string = string.replace("%%", "%");
+        string
+    }
+
+    pub async fn stream(&self) -> Result<Stream, Error> {
+        if let Some(ref proxy_command) = self.proxy_command {
+            let proxy_command = self.expand_tokens(proxy_command);
+            let cmd: Vec<&str> = proxy_command.split(' ').collect();
+            Stream::proxy_command(cmd.first().unwrap_or(&""), cmd.get(1..).unwrap_or(&[]))
+                .await
+                .map_err(Into::into)
+        } else {
+            Stream::tcp_connect((self.host(), self.port()))
+                .await
+                .map_err(Into::into)
+        }
     }
 }
 
@@ -111,13 +166,34 @@ impl HostEntry {
     }
 }
 
-struct SshConfig {
+#[derive(Clone, Debug)]
+pub struct SshConfig {
     entries: Vec<HostEntry>,
 }
 
 impl SshConfig {
+    pub fn parse(s: &str) -> Result<Self, Error> {
+        parse_ssh_config(s)
+    }
+
+    pub fn parse_path<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
+        Self::parse(fs::read_to_string(path)?.as_str())
+    }
+
+    pub fn parse_home() -> Result<Self, Error> {
+        let mut home = if let Some(home) = home::home_dir() {
+            home
+        } else {
+            return Err(Error::NoHome);
+        };
+        home.push(".ssh");
+        home.push("config");
+        Self::parse_path(home)
+    }
+
     pub fn query(&self, host: &str) -> HostConfig {
-        self.entries
+        let mut entry = self
+            .entries
             .iter()
             .filter_map(|e| {
                 if e.matches(host) {
@@ -126,76 +202,17 @@ impl SshConfig {
                     None
                 }
             })
-            .fold(HostConfig::default(), HostConfig::merge)
-    }
-}
+            .fold(HostConfig::default(), HostConfig::merge);
 
-#[derive(Clone, Debug)]
-pub struct Config {
-    host_name: String,
-    user: Option<String>,
-    port: Option<u16>,
-    host_config: HostConfig,
-}
-
-impl Config {
-    pub fn default(host: &str) -> Self {
-        Self {
-            host_name: host.to_string(),
-            user: None,
-            port: None,
-            host_config: HostConfig::default(),
+        let hostname = &mut entry.hostname;
+        if hostname.is_none() {
+            *hostname = Some(host.to_string());
         }
-    }
-
-    fn user(&self) -> String {
-        self.user
-            .as_deref()
-            .or(self.host_config.user.as_deref())
-            .map(ToString::to_string)
-            .unwrap_or_else(whoami::username)
-    }
-
-    fn port(&self) -> u16 {
-        self.host_config.port.or(self.port).unwrap_or(22)
-    }
-
-    fn host(&self) -> &str {
-        self.host_config
-            .hostname
-            .as_ref()
-            .unwrap_or(&self.host_name)
-    }
-
-    // Look for any of the ssh_config(5) percent-style tokens and expand them
-    // based on current data in the struct, returning a new String. This function
-    // can be employed late/lazy eg just before establishing a stream using ProxyCommand
-    // but also can be used to modify Hostname as config parse time
-    fn expand_tokens(&self, original: &str) -> String {
-        let mut string = original.to_string();
-        string = string.replace("%u", &self.user());
-        string = string.replace("%h", self.host()); // remote hostname (from context "host")
-        string = string.replace("%H", self.host()); // remote hostname (from context "host")
-        string = string.replace("%p", &format!("{}", self.port())); // original typed hostname (from context "host")
-        string = string.replace("%%", "%");
-        string
-    }
-
-    pub async fn stream(&self) -> Result<Stream, Error> {
-        if let Some(ref proxy_command) = self.host_config.proxy_command {
-            let proxy_command = self.expand_tokens(proxy_command);
-            let cmd: Vec<&str> = proxy_command.split(' ').collect();
-            Stream::proxy_command(cmd.first().unwrap_or(&""), cmd.get(1..).unwrap_or(&[]))
-                .await
-                .map_err(Into::into)
-        } else {
-            Stream::tcp_connect((self.host(), self.port()))
-                .await
-                .map_err(Into::into)
-        }
+        entry
     }
 }
 
+#[inline(always)]
 fn parse_ssh_config(contents: &str) -> Result<SshConfig, Error> {
     let mut entries = Vec::new();
 
@@ -203,86 +220,116 @@ fn parse_ssh_config(contents: &str) -> Result<SshConfig, Error> {
     let mut config = HostConfig::default();
     let mut found_params = false;
 
-    for line in contents.lines() {
-        let tokens = line.trim().splitn(2, ' ').collect::<Vec<&str>>();
-        if tokens.len() == 2 {
-            let (key, value) = (tokens.first().unwrap_or(&""), tokens.get(1).unwrap_or(&""));
-            let lower = key.to_lowercase();
-            if lower != "host" {
-                found_params = true;
+    'parse_loop: for line in contents.lines().map(str::trim) {
+        // Line is a comment
+        if line.starts_with('#') || line.is_empty() {
+            continue 'parse_loop;
+        }
+
+        // Tokens WILL be of length 2
+        let tokens = {
+            // First try splitting on '='
+            let tokens_split_on_eq = line.split('=').collect::<Vec<_>>();
+            if tokens_split_on_eq.len() == 2 {
+                tokens_split_on_eq
+            } else {
+                // Then try splitting on whitespace
+                let tokens_split_on_wsp = line.splitn(2, ' ').collect::<Vec<_>>();
+                if tokens_split_on_wsp.len() == 2 {
+                    tokens_split_on_wsp
+                } else {
+                    // If both fail, skip this entry
+                    continue 'parse_loop;
+                }
             }
-            match lower.as_str() {
-                "host" => {
-                    let patterns = value
-                        .split_ascii_whitespace()
-                        .filter_map(|pattern| {
-                            if pattern.is_empty() {
-                                None
-                            } else {
-                                let (pattern, negated) =
-                                    if let Some(pattern) = pattern.strip_prefix('!') {
-                                        (pattern, true)
-                                    } else {
-                                        (pattern, false)
-                                    };
-                                Some(HostPattern {
-                                    pattern: pattern.to_string(),
-                                    negated,
-                                })
-                            }
-                        })
-                        .collect();
+        };
 
-                    if let Some(host_patterns) = host_patterns.take() {
-                        let host_config = std::mem::take(&mut config);
-                        entries.push(HostEntry {
-                            host_patterns,
-                            host_config,
-                        });
-                    } else if found_params {
-                        return Err(Error::HostNotFound);
-                    }
+        let (key, value) = (tokens[0].trim_end(), tokens[1].trim_start());
+        let lower = key.to_lowercase();
+        if lower != "host" {
+            found_params = true;
+        }
+        match lower.as_str() {
+            "host" => {
+                let patterns = value
+                    .split_ascii_whitespace()
+                    .filter_map(|pattern| {
+                        if pattern.is_empty() {
+                            None
+                        } else {
+                            let (pattern, negated) =
+                                if let Some(pattern) = pattern.strip_prefix('!') {
+                                    (pattern, true)
+                                } else {
+                                    (pattern, false)
+                                };
+                            Some(HostPattern {
+                                pattern: pattern.to_string(),
+                                negated,
+                            })
+                        }
+                    })
+                    .collect();
 
-                    found_params = false;
-                    host_patterns = Some(patterns);
+                if let Some(host_patterns) = host_patterns.take() {
+                    let host_config = std::mem::take(&mut config);
+                    entries.push(HostEntry {
+                        host_patterns,
+                        host_config,
+                    });
+                } else if found_params {
+                    return Err(Error::HostNotFound);
                 }
-                "user" => config.user = Some(value.trim_start().to_string()),
-                "hostname" => config.hostname = Some(value.trim_start().to_string()),
-                "port" => {
-                    if let Ok(port) = value.trim_start().parse::<u16>() {
-                        config.port = Some(port)
-                    }
+
+                found_params = false;
+                host_patterns = Some(patterns);
+            }
+            "user" => config.user = Some(value.strip_quotes().to_string()),
+            "hostname" => config.hostname = Some(value.strip_quotes().to_string()),
+            "port" => {
+                if let Ok(port) = value.parse::<u16>() {
+                    config.port = Some(port)
                 }
-                "identityfile" => {
-                    let identity_file = value.trim_start().strip_quotes().expand_home()?;
-                    if let Some(files) = config.identity_file.as_mut() {
-                        files.push(identity_file);
-                    } else {
-                        config.identity_file = Some(vec![identity_file])
-                    }
+            }
+            "identityfile" => {
+                let identity_file = value.strip_quotes().expand_home()?;
+                if let Some(files) = config.identity_file.as_mut() {
+                    files.push(identity_file);
+                } else {
+                    config.identity_file = Some(vec![identity_file])
                 }
-                "proxycommand" => config.proxy_command = Some(value.trim_start().to_string()),
-                "proxyjump" => config.proxy_jump = Some(value.trim_start().to_string()),
-                "addkeystoagent" => {
-                    let value = match value.to_lowercase().as_str() {
-                        "yes" => AddKeysToAgent::Yes,
-                        "confirm" => AddKeysToAgent::Confirm,
-                        "ask" => AddKeysToAgent::Ask,
-                        _ => AddKeysToAgent::No,
-                    };
-                    config.add_keys_to_agent = Some(value)
-                }
-                "userknownhostsfile" => {
-                    config.user_known_hosts_file =
-                        Some(value.trim_start().strip_quotes().expand_home()?);
-                }
-                "stricthostkeychecking" => match value.to_lowercase().as_str() {
-                    "no" => config.strict_host_key_checking = Some(false),
-                    _ => config.strict_host_key_checking = Some(true),
-                },
-                key => {
-                    debug!("{:?}", key);
-                }
+            }
+            "identityagent" => {
+                let identity_agent = value.strip_quotes();
+                let socket_path = if identity_agent == "SSH_AUTH_SOCK" {
+                    IdentityAgent::Var("SSH_AUTH_SOCK".to_string())
+                } else if identity_agent.starts_with('$') {
+                    IdentityAgent::Var(identity_agent.to_string())
+                } else {
+                    IdentityAgent::Path(identity_agent.to_string())
+                };
+                config.identity_agent = Some(socket_path);
+            }
+            "proxycommand" => config.proxy_command = Some(value.strip_quotes().to_string()),
+            "proxyjump" => config.proxy_jump = Some(value.strip_quotes().to_string()),
+            "addkeystoagent" => {
+                let value = match value.to_lowercase().as_str() {
+                    "yes" => AddKeysToAgent::Yes,
+                    "confirm" => AddKeysToAgent::Confirm,
+                    "ask" => AddKeysToAgent::Ask,
+                    _ => AddKeysToAgent::No,
+                };
+                config.add_keys_to_agent = Some(value)
+            }
+            "userknownhostsfile" => {
+                config.user_known_hosts_file = Some(value.strip_quotes().expand_home()?);
+            }
+            "stricthostkeychecking" => match value.to_lowercase().as_str() {
+                "no" => config.strict_host_key_checking = Some(false),
+                _ => config.strict_host_key_checking = Some(true),
+            },
+            other_key => {
+                debug!("{:?}", other_key);
             }
         }
     }
@@ -299,35 +346,6 @@ fn parse_ssh_config(contents: &str) -> Result<SshConfig, Error> {
     }
 
     Ok(SshConfig { entries })
-}
-
-pub fn parse(file: &str, host: &str) -> Result<Config, Error> {
-    let ssh_config = parse_ssh_config(file)?;
-    let host_config = ssh_config.query(host);
-    Ok(Config {
-        host_name: host.to_string(),
-        user: None,
-        port: None,
-        host_config,
-    })
-}
-
-pub fn parse_home(host: &str) -> Result<Config, Error> {
-    let mut home = if let Some(home) = home::home_dir() {
-        home
-    } else {
-        return Err(Error::NoHome);
-    };
-    home.push(".ssh");
-    home.push("config");
-    parse_path(&home, host)
-}
-
-pub fn parse_path<P: AsRef<Path>>(path: P, host: &str) -> Result<Config, Error> {
-    let mut s = String::new();
-    let mut b = std::fs::File::open(path)?;
-    b.read_to_string(&mut s)?;
-    parse(&s, host)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -383,7 +401,7 @@ mod tests {
     #![allow(clippy::expect_used)]
     use std::path::{Path, PathBuf};
 
-    use crate::{parse, AddKeysToAgent, Config, Error, SshConfigStrExt};
+    use crate::{AddKeysToAgent, Error, IdentityAgent, SshConfig, SshConfigStrExt};
 
     #[test]
     fn strip_quotes() {
@@ -421,20 +439,6 @@ mod tests {
     }
 
     #[test]
-    fn default_config() {
-        let config: Config = Config::default("some_host");
-        assert_eq!(whoami::username(), config.user());
-        assert_eq!("some_host", config.host_name);
-        assert_eq!(22, config.port());
-        assert_eq!(None, config.host_config.identity_file);
-        assert_eq!(None, config.host_config.proxy_command);
-        assert_eq!(None, config.host_config.proxy_jump);
-        assert_eq!(None, config.host_config.add_keys_to_agent);
-        assert_eq!(None, config.host_config.user_known_hosts_file);
-        assert_eq!(None, config.host_config.strict_host_key_checking);
-    }
-
-    #[test]
     fn basic_config() {
         let value = r"#
 Host test_host
@@ -442,6 +446,7 @@ Host test_host
   User trinity
   Hostname foo.com
   Port 23
+  IdentityAgent SSH_AUTH_SOCK
   AddKeysToAgent confirm
   UserKnownHostsFile /some/special/host_file
   StrictHostKeyChecking no
@@ -451,27 +456,28 @@ Host test_host
             home::home_dir().expect("homedir").to_str().expect("to_str"),
             "/.ssh/id_ed25519"
         ));
-        let config = parse(value, "test_host").expect("parse");
-        assert_eq!("trinity", config.user());
+        let config = SshConfig::parse(value).expect("parse").query("test_host");
+        assert_eq!("trinity", config.user.as_ref().expect("user"));
         assert_eq!("foo.com", config.host());
         assert_eq!(23, config.port());
-        assert_eq!(Some(vec![identity_file,]), config.host_config.identity_file);
-        assert_eq!(None, config.host_config.proxy_command);
-        assert_eq!(None, config.host_config.proxy_jump);
         assert_eq!(
-            Some(AddKeysToAgent::Confirm),
-            config.host_config.add_keys_to_agent
+            Some(IdentityAgent::Var("SSH_AUTH_SOCK".to_string())),
+            config.identity_agent
         );
+        assert_eq!(Some(vec![identity_file,]), config.identity_file);
+        assert_eq!(None, config.proxy_command);
+        assert_eq!(None, config.proxy_jump);
+        assert_eq!(Some(AddKeysToAgent::Confirm), config.add_keys_to_agent);
         assert_eq!(
             Some(Path::new("/some/special/host_file")),
-            config.host_config.user_known_hosts_file.as_deref()
+            config.user_known_hosts_file.as_deref()
         );
-        assert_eq!(Some(false), config.host_config.strict_host_key_checking);
+        assert_eq!(Some(false), config.strict_host_key_checking);
     }
 
     #[test]
     fn multiple_patterns() {
-        let config = parse(
+        let config = SshConfig::parse(
             r#"
 Host a.test_host
     Port 42
@@ -487,11 +493,11 @@ Host *
     Hostname invalid
     IdentityFile '/path/to/id_rsa'
         "#,
-            "a.test_host",
         )
-        .expect("config is valid");
+        .expect("config is valid")
+        .query("a.test_host");
 
-        assert_eq!("trinity", config.user());
+        assert_eq!("trinity", config.user.as_ref().expect("user"));
         assert_eq!("foo.com", config.host());
         assert_eq!(42, config.port());
         assert_eq!(
@@ -499,13 +505,15 @@ Host *
                 PathBuf::from("/path/to/id_ed25519"),
                 PathBuf::from("/path/to/id_rsa")
             ]),
-            config.host_config.identity_file
+            config.identity_file
         )
     }
 
     #[test]
     fn empty_ssh_config() {
-        let ssh_config = parse("\n\n\n", "test_host").expect("parse");
+        let ssh_config = SshConfig::parse("\n\n\n")
+            .expect("parse")
+            .query("test_host");
         assert_eq!(ssh_config.host(), "test_host");
         assert_eq!(ssh_config.port(), 22);
     }
@@ -513,18 +521,18 @@ Host *
     #[test]
     fn malformed() {
         assert!(matches!(
-            parse("Hostname foo.com", "malformed"),
+            SshConfig::parse("Hostname foo.com"),
             Err(Error::HostNotFound)
         ));
         assert!(matches!(
-            parse("Hostname foo.com\nHost foo", "malformed"),
+            SshConfig::parse("Hostname foo.com\nHost foo"),
             Err(Error::HostNotFound)
         ))
     }
 
     #[test]
     fn is_clone() {
-        let config: Config = Config::default("some_host");
+        let config = SshConfig::parse("").expect("empty config");
         let _ = config.clone();
     }
 }

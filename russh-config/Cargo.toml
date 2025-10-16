@@ -7,13 +7,13 @@ include = ["Cargo.toml", "src/lib.rs", "src/proxy.rs"]
 license = "Apache-2.0"
 name = "russh-config"
 repository = "https://github.com/warp-tech/russh"
-version = "0.54.5"
+version = "0.55.0"
 rust-version = "1.75"
 
 [dependencies]
 home.workspace = true
 futures.workspace = true
-globset = "0.4"
+globset = "=0.4.16"
 log.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "macros", "process"] }
