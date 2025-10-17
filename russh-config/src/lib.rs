@@ -5,7 +5,7 @@
     clippy::panic
 )]
 use std::path::{Path, PathBuf};
-use std::{env, fs};
+use std::{env, fs, io};
 
 use globset::Glob;
 use log::debug;
@@ -14,6 +14,8 @@ use thiserror::*;
 #[derive(Debug, Error)]
 /// anyhow::Errors.
 pub enum Error {
+    #[error("URI malformed")]
+    MalformedUri,
     #[error("Host not found")]
     HostNotFound,
     #[error("No home directory")]
@@ -24,13 +26,14 @@ pub enum Error {
 
 mod proxy;
 pub use proxy::*;
+use tokio::net::{self, UnixStream};
 
 #[derive(Clone, Debug, Default)]
 pub struct HostConfig {
     /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#User>
     pub user: Option<String>,
     /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#Hostname>
-    pub hostname: Option<String>,
+    pub hostname: String,
     /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#Port>
     pub port: Option<u16>,
     /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#IdentityFile>
@@ -40,7 +43,7 @@ pub struct HostConfig {
     /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#ProxyCommand>
     pub proxy_command: Option<String>,
     /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#ProxyJump>
-    pub proxy_jump: Option<String>,
+    pub proxy_jump: Option<Vec<String>>,
     /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#AddKeysToAgent>
     pub add_keys_to_agent: Option<AddKeysToAgent>,
     /// <http://man.openbsd.org/OpenBSD-current/man5/ssh_config.5#UserKnownHostsFile>
@@ -54,14 +57,27 @@ pub enum IdentityAgent {
     Var(String),
     Path(String),
 }
+
 impl IdentityAgent {
-    pub fn resolve_path(&self) -> Option<PathBuf> {
+    pub fn resolve_path(&self) -> Result<PathBuf, Error> {
         match self {
-            Self::Path(path) => path.as_str().expand_home().ok(),
-            Self::Var(var) => env::var(var)
-                .ok()
-                .and_then(|s| s.as_str().expand_home().ok()),
+            Self::Path(path) => path.as_str().expand_home(),
+            Self::Var(var) => env::var(&var)
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("Failed to read environment variable {var}: {e:?}"),
+                    )
+                    .into()
+                })
+                .and_then(|s| s.as_str().expand_home()),
         }
+    }
+
+    pub async fn stream(&self) -> Result<net::UnixStream, Error> {
+        UnixStream::connect(self.resolve_path()?)
+            .await
+            .map_err(|e| e.into())
     }
 }
 
@@ -79,7 +95,6 @@ impl HostConfig {
             left,
             right,
             user,
-            hostname,
             port,
             identity_agent,
             proxy_command,
@@ -88,6 +103,10 @@ impl HostConfig {
             user_known_hosts_file,
             strict_host_key_checking
         );
+
+        if left.hostname.is_empty() {
+            left.hostname = right.hostname.clone();
+        }
 
         // Special-case IdentityFile param
         if let Some(right_identity_files) = right.identity_file.as_deref() {
@@ -100,14 +119,6 @@ impl HostConfig {
         left
     }
 
-    fn host(&self) -> &str {
-        self.hostname.as_deref().unwrap_or_default()
-    }
-
-    fn port(&self) -> u16 {
-        self.port.unwrap_or(22)
-    }
-
     // Look for any of the ssh_config(5) percent-style tokens and expand them
     // based on current data in the struct, returning a new String. This function
     // can be employed late/lazy eg just before establishing a stream using ProxyCommand
@@ -115,25 +126,34 @@ impl HostConfig {
     fn expand_tokens(&self, original: &str) -> String {
         let mut string = original.to_string();
         string = string.replace("%u", self.user.as_deref().unwrap_or_default());
-        string = string.replace("%h", self.host());
-        string = string.replace("%H", self.host());
+        string = string.replace("%h", &self.hostname.clone());
+        string = string.replace("%H", &self.hostname.clone());
         string = string.replace("%p", &self.port.unwrap_or(22).to_string());
         string = string.replace("%%", "%");
         string
     }
 
-    pub async fn stream(&self) -> Result<Stream, Error> {
-        if let Some(ref proxy_command) = self.proxy_command {
+    pub async fn stream(
+        &self,
+        config: &SshConfig,
+    ) -> Result<(Stream, Vec<(String, String, u16)>), Error> {
+        let (user, host, port) = match &self.proxy_jump {
+            Some(jumps) if !jumps.is_empty() => config.parse_uri_with_config(&jumps[1]),
+            _ => (self.user.clone(), self.hostname.clone(), self.port),
+        };
+        let stream = if let Some(ref proxy_command) = self.proxy_command {
             let proxy_command = self.expand_tokens(proxy_command);
             let cmd: Vec<&str> = proxy_command.split(' ').collect();
             Stream::proxy_command(cmd.first().unwrap_or(&""), cmd.get(1..).unwrap_or(&[]))
                 .await
-                .map_err(Into::into)
+                .map_err(Into::<Error>::into)
         } else {
-            Stream::tcp_connect((self.host(), self.port()))
+            Stream::tcp_connect((self.hostname.clone(), self.port.unwrap_or(22)))
                 .await
                 .map_err(Into::into)
-        }
+        };
+
+        todo!()
     }
 }
 
@@ -205,11 +225,37 @@ impl SshConfig {
             .fold(HostConfig::default(), HostConfig::merge);
 
         let hostname = &mut entry.hostname;
-        if hostname.is_none() {
-            *hostname = Some(host.to_string());
+        if hostname.is_empty() {
+            *hostname = host.to_string();
         }
         entry
     }
+
+    pub fn parse_uri_with_config(&self, uri: &str) -> (Option<String>, String, Option<u16>) {
+        let (mut user, mut host, mut port) = parse_uri(uri);
+        let config_entry = self.query(&host);
+
+        user = user.or(config_entry.user.clone());
+        if !config_entry.host().is_empty() {
+            host = config_entry.host().to_owned();
+        }
+        port = port.or(config_entry.port);
+
+        (user, host, port)
+    }
+}
+
+pub fn parse_uri(uri: &str) -> (Option<String>, String, Option<u16>) {
+    let uri = uri.strip_prefix("ssh://").unwrap_or(uri);
+    let (u, rest) = uri
+        .split_once('@')
+        .map(|(u, rest)| (Some(u.to_string()), rest))
+        .unwrap_or((None, uri));
+    let (h, p) = rest
+        .split_once(':')
+        .map(|(h, p)| (h.to_string(), p.parse::<u16>().ok()))
+        .unwrap_or((rest.to_string(), None));
+    (u, h, p)
 }
 
 #[inline(always)]
@@ -285,7 +331,7 @@ fn parse_ssh_config(contents: &str) -> Result<SshConfig, Error> {
                 host_patterns = Some(patterns);
             }
             "user" => config.user = Some(value.strip_quotes().to_string()),
-            "hostname" => config.hostname = Some(value.strip_quotes().to_string()),
+            "hostname" => config.hostname = value.strip_quotes().to_string(),
             "port" => {
                 if let Ok(port) = value.parse::<u16>() {
                     config.port = Some(port)
@@ -311,7 +357,10 @@ fn parse_ssh_config(contents: &str) -> Result<SshConfig, Error> {
                 config.identity_agent = Some(socket_path);
             }
             "proxycommand" => config.proxy_command = Some(value.strip_quotes().to_string()),
-            "proxyjump" => config.proxy_jump = Some(value.strip_quotes().to_string()),
+            "proxyjump" => {
+                config.proxy_jump =
+                    Some(value.strip_quotes().split(',').map(String::from).collect())
+            }
             "addkeystoagent" => {
                 let value = match value.to_lowercase().as_str() {
                     "yes" => AddKeysToAgent::Yes,
